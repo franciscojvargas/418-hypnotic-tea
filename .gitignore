@@ -1,0 +1,15 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Entorno / config local
+.claude/
+.DS_Store
+
+# Audio generado (salida de render.py) — NO se versiona, se regenera.
+*.wav
+
+# Excepción: los samples fuente SÍ se versionan (los necesita render.py).
+!samples/**/*.wav
