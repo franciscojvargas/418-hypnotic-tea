@@ -15,7 +15,7 @@ Track de **hard groove hipnótico de club** (techno underground)
 renderizado por código. Sin IA generativa: todo es síntesis DSP + samples
 procesados con numpy/scipy/soundfile.
 
-> 🎧 **Escuchar:** [SoundCloud](URL_SOUNDCLOUD)
+> 🎧 **Escuchar:** [SoundCloud](https://soundcloud.com/418techno/418-hypnotic-tea)
 
 Este repositorio contiene **solo el código** para generar el tema. El audio
 (`418-hypnotic-tea.wav` + 15 stems) es la *salida* de `render.py` y no se
