@@ -33,7 +33,7 @@ from engine.fx import (
 from engine.atmos import sub_boom, reverse_swell, rumble_hit, atmos_drone, shaker, rim
 from engine.automation import (
     rng, humanize_pos, humanize_vel,
-    breakpoint_env, lfo, moving_lowpass, reverb_space
+    breakpoint_env, lfo, moving_lowpass, moving_highpass, reverb_space
 )
 
 RND = rng(42)  # generador aleatorio con semilla fija → render reproducible
@@ -393,6 +393,9 @@ def in_groove(bar):
     return (in_groovein(bar) or in_main(bar) or in_rebuild(bar) or in_peak(bar))
 
 STOP_KICK_BARS = (95,)   # único silencio de kick (tensión antes del break)
+# Barras pares donde el acid calla 1 compás justo antes de cambiar de sección
+# (antes de main 48, break 96 y peak 112) = respiro que rompe la monotonía.
+ACID_SKIP_BARS = (46, 94, 110)
 
 # --- Bucle de secuenciación: escribe cada compás en los buffers -------------
 for bar in range(BARS):
@@ -482,6 +485,10 @@ for bar in range(BARS):
                 place_stereo(rim_L, rim_R, RIM_S, pr,
                              gain=humanize_vel(0.50, 0.06, RND), pan=pan)
         for st in range(16):
+            # Drop ~22% en los off-steps = ralea el shaker, deja respirar el agudo
+            # (antes sonaba en las 16 + ganancia alta = embarrado).
+            if st % 2 == 1 and RND.random() < 0.22:
+                continue
             ps  = humanize_pos(spos_sw(gs + st), 2.5, RND)
             vsh = humanize_vel(0.30 if st % 2 == 0 else 0.20, 0.05, RND)
             pan = 0.4 if st % 2 == 0 else -0.4
@@ -500,7 +507,11 @@ for bar in range(BARS):
 
     # ACID (melodía): mismo patrón siempre; solo cambia la ganancia y si usa el
     # patrón denso o el ralo. Se coloca en compases pares (cada 2 barras).
-    if bar % 2 == 0:
+    # Micro-variación para matar la monotonía en 4:30 sin perder la hipnosis:
+    #   - swing: alinea el acid con hats/rim/shaker (todos van con spos_sw).
+    #   - thin: cada 16 barras adelgaza (salta notas no acentuadas).
+    #   - skip: 1 barra de silencio justo antes de cada sección = respiro.
+    if bar % 2 == 0 and bar not in ACID_SKIP_BARS:
         ag = pat = None
         if in_intro(bar) and bar >= 24:
             ag, pat = 0.45, ACID_SPARSE
@@ -515,8 +526,11 @@ for bar in range(BARS):
         elif in_peak(bar):
             ag, pat = 0.94, ACID_PATTERN
         if pat is not None:
+            thin = (bar % 16 == 14)
             for st, note, acc in pat:
-                p = spos(gs + st)
+                if thin and not acc and (st % 3 == 0):
+                    continue
+                p = spos_sw(gs + st)
                 place(acid_L, ACID_NOTE[(note, acc)], p, ag)
                 place(acid_R, ACID_NOTE[(note, acc)], p, ag)
 
@@ -866,12 +880,12 @@ GAIN_BASS  = 0.44
 GAIN_FX    = 0.50
 GAIN_STAB  = 0.28
 GAIN_RIDE  = 0.30
-GAIN_PAD   = 0.06
+GAIN_PAD   = 0.11
 GAIN_ACID  = 0.24
 GAIN_VOCAL = 0.18
 GAIN_RUMBLE = 0.30
 GAIN_RIM    = 0.55
-GAIN_SHAKER = 1.5
+GAIN_SHAKER = 0.9
 GAIN_DRONE  = 0.38
 
 # Suma ponderada de todas las capas = mezcla estéreo final (pre-master).
@@ -920,6 +934,16 @@ print(f"OK ({len(STEMS)} pistas → stems/)")
 # Cadena de masterización sobre la mezcla completa, en orden:
 print("Master bus... ", end='', flush=True)
 
+# 0) DJ FILTER: high-pass automatizado en intro (0-16) y outro (152-159). Con
+#    cutoff alto recorta los graves para mezclar la pista de entrada/salida
+#    sobre otro track (uso real de DJ); en el cuerpo (16-152) el filtro está
+#    abierto a 20 Hz = pasa todo, no toca el sonido.
+DJ_HP_CUT = breakpoint_env(TOTAL_SAMPLES, [
+    (0, 520), (8, 200), (16, 20), (152, 20), (156, 220), (159, 520),
+], bpm=BPM)
+mix_L = moving_highpass(mix_L, DJ_HP_CUT, q=0.7)
+mix_R = moving_highpass(mix_R, DJ_HP_CUT, q=0.7)
+
 # 1) EQ master: domar sub (low-cut 24 + shelf -2), quitar mud (205 Hz),
 #    presencia (2.6k) y aire (11k). Va ANTES del comp.
 for ch in [mix_L, mix_R]:
@@ -937,9 +961,11 @@ mix_R[:] = compress(mix_R, threshold=0.72, ratio=1.4, attack_ms=20, release_ms=2
 mix_L, mix_R = mono_low_end(mix_L, mix_R, crossover_hz=160)
 mix_L, mix_R = stereo_width(mix_L, mix_R, amount=0.28)
 
-# 4) Empujar el nivel hacia el limiter (+5.5 dB sobre el pico actual = loudness).
+# 4) Empujar el nivel hacia el limiter (+9 dB sobre el pico actual = loudness).
+#    Hard groove de club pide RMS denso (~-8/-9 dBFS); el soft_clip + brickwall
+#    de abajo absorben los picos extra sin reventar.
 peak_pre = max(np.max(np.abs(mix_L)), np.max(np.abs(mix_R)), 1e-9)
-target   = 10 ** (+5.5 / 20.0) / peak_pre
+target   = 10 ** (+9.0 / 20.0) / peak_pre
 mix_L *= target
 mix_R *= target
 
