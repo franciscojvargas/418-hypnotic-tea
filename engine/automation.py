@@ -91,16 +91,6 @@ def lfo(total_samples, rate_bars=4.0, depth=1.0, center=0.0,
     return center + depth * w
 
 
-def apply_curve(signal, curve):
-    """Multiplica una señal por una curva de automatización (mismo length)."""
-    n = min(len(signal), len(curve))
-    out = signal.astype(np.float64).copy()
-    out[:n] *= curve[:n]
-    return out.astype(signal.dtype)
-
-
-# ─── 2. RAMBLE / HUMANIZE: desorden controlado ────────────────────────────────
-
 def humanize_pos(pos, time_jitter_ms, rng_, sr=SR):
     """Mueve un onset ±jitter ms aleatoriamente. Mata el feel 'machine-gun'."""
     j = (rng_.random() * 2 - 1) * time_jitter_ms * 0.001 * sr
@@ -111,34 +101,6 @@ def humanize_vel(vel, vel_jitter, rng_):
     """Varía la velocidad ±vel_jitter (fracción). 0.12 = ±12 %."""
     return float(vel * (1.0 + (rng_.random() * 2 - 1) * vel_jitter))
 
-
-def ramble(base_pattern, ghost_prob, rng_, ghost_vel=0.35):
-    """
-    Genera una variación 'rambling' de un patrón de 16 pasos:
-      - mantiene los hits originales,
-      - añade ghost notes en pasos vacíos con probabilidad ghost_prob,
-      - devuelve lista de (step, velocidad).
-
-    Llámalo CADA compás con el mismo rng_ → cada compás es ligeramente
-    distinto pero coherente. Esa es la esencia del groove "vivo".
-    """
-    hits = []
-    for s, on in enumerate(base_pattern):
-        if on:
-            hits.append((s, 1.0))
-        elif rng_.random() < ghost_prob:
-            # los ghosts caen mejor en semicorcheas off (impares)
-            v = ghost_vel * (1.2 if s % 2 == 1 else 0.8)
-            hits.append((s, v))
-    return hits
-
-
-def maybe_drop(prob, rng_):
-    """True con probabilidad prob — para 'saltarse' un hit y crear huecos."""
-    return rng_.random() < prob
-
-
-# ─── 3. FILTRO VARIABLE EN EL TIEMPO (barridos) ───────────────────────────────
 
 def _lp_coeffs(cutoff_hz, q, sr=SR):
     w0     = 2 * np.pi * np.clip(cutoff_hz, 20.0, sr / 2 * 0.98) / sr
@@ -255,22 +217,3 @@ def reverb_space(signal, sr=SR, predelay_ms=18.0, decay=0.42,
     return (s + tail * wet_arr).astype(signal.dtype)
 
 
-def reverb_throw(signal, throw_bars, length_bars=2.0, peak_wet=0.5,
-                 bpm=142.0, spb=16, sr=SR, **rev):
-    """
-    'Throw' de reverb: ráfagas de reverb que aparecen en compases concretos
-    (típico al final de una frase de 8 compases) y decaen. Da sensación de
-    apertura en las transiciones sin lavar todo el track.
-
-    throw_bars: lista de compases donde lanzar el throw (p.ej. [15, 31, 47]).
-    """
-    n   = len(signal)
-    wet_curve = np.zeros(n)
-    for b in throw_bars:
-        s0 = bar_to_sample(b, bpm, spb, sr)
-        s1 = bar_to_sample(b + length_bars, bpm, spb, sr)
-        s1 = min(s1, n)
-        if s1 <= s0:
-            continue
-        wet_curve[s0:s1] = np.linspace(peak_wet, 0.0, s1 - s0)
-    return reverb_space(signal, sr=sr, wet=wet_curve, **rev)

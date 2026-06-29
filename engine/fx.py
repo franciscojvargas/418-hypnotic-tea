@@ -90,14 +90,6 @@ def reverb_plate(signal, sr=SR, decay=0.35, room=0.45, wet=0.18):
     return out.astype(signal.dtype)
 
 
-def eq_high_shelf(signal, freq=8000.0, gain_db=2.5, sr=SR):
-    """High shelf boost/cut."""
-    b, a = butter(1, freq / (sr / 2), btype='high')
-    high = lfilter(b, a, signal)
-    gain_lin = 10 ** (gain_db / 20.0) - 1.0
-    return signal + high * gain_lin
-
-
 def eq_low_cut(signal, freq=28.0, sr=SR):
     """High-pass para limpiar subsónicos."""
     sos = butter(2, freq / (sr / 2), btype='high', output='sos')
@@ -302,13 +294,6 @@ def mono_low_end(left, right, crossover_hz=180.0, sr=SR):
     mono_low = (sosfilt(sos_lp, left) + sosfilt(sos_lp, right)) * 0.5
     return (mono_low + sosfilt(sos_hp, left)).astype(left.dtype), \
            (mono_low + sosfilt(sos_hp, right)).astype(right.dtype)
-
-
-def normalize(signal, target_db=-1.0):
-    peak = np.max(np.abs(signal))
-    if peak < 1e-10:
-        return signal
-    return (signal * (10 ** (target_db / 20.0) / peak)).astype(signal.dtype)
 
 
 def fade_in(signal, duration_s, sr=SR):
