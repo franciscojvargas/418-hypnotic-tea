@@ -1,21 +1,13 @@
 """
 418 - hypnotic tea
 HARD GROOVE HIPNÓTICO 142 BPM, 160 barras (~4:30) → WAV estéreo 24-bit.
-Percusión protagonista (samples + sub rodante) + acid monolítico (1 patrón,
-evoluciona SOLO por filtro). Sin drama EDM: transiciones casi imperceptibles.
+Percusión protagonista + acid monolítico (1 patrón, evoluciona solo por filtro).
 
-Estructura: intro 0-31 (tool-y, DJ) / groove-in 32-47 / main 48-95 (núcleo
-monolítico) / break 96-103 (dip sutil, kick rueda) / rebuild 104-111 /
-peak 112-143 / outro 144-159 (drumcéntrico).
+Estructura (compases): intro 0-31 / groove-in 32-47 / main 48-79 /
+pausa 80-95 (~2:15) / rebuild 96-111 / peak 112-143 / outro 144-159.
 
-Flujo del script (de arriba a abajo):
-  1. Constantes de tempo/grid y utilidades para colocar audio en el timeline.
-  2. Carga de samples (kick/hat/snare/perc) + síntesis de sonidos (sub, acid,
-     stab, ride, pad, vocal, atmósfera).
-  3. Secuenciación barra a barra: escribe cada hit en su buffer de capa.
-  4. Procesado por bus: EQ/comp/sidechain/reverb por capa + envolventes de
-     energía (breakpoint_env) que activan/apagan capas según la sección.
-  5. Mezcla, export de stems y cadena de master → WAV final.
+Flujo: constantes → samples/síntesis → secuenciación por compás →
+procesado por bus + envolventes de energía → mezcla, stems y master.
 
 Uso: venv/bin/python render.py
 """
@@ -23,59 +15,53 @@ import os
 import numpy as np
 import soundfile as sf
 
-# Motor DSP propio (engine/): efectos de mezcla, generadores de atmósfera y
-# helpers de automatización. Sin IA: todo es numpy/scipy.
 from engine.fx import (
     compress, sidechain_compress, reverb_plate, saturate, delay_pingpong,
     eq_low_cut, eq_lp, eq_low_shelf, eq_high_shelf_biquad, eq_mid_boost,
     stereo_width, mono_low_end, limiter_brickwall, soft_clip, fade_in, fade_out
 )
-from engine.atmos import sub_boom, reverse_swell, rumble_hit, atmos_drone, shaker, rim
+from engine.atmos import (sub_boom, reverse_swell, rumble_hit, atmos_drone,
+                          shaker, rim, crash, tom, impact)
 from engine.automation import (
     rng, humanize_pos, humanize_vel,
     breakpoint_env, lfo, moving_lowpass, moving_highpass, reverb_space
 )
 
-RND = rng(42)  # generador aleatorio con semilla fija → render reproducible
+RND = rng(42)  # semilla fija → render reproducible
 
-# --- Tempo y rejilla rítmica -------------------------------------------------
-SR     = 44100          # sample rate (Hz)
-BPM    = 142.0          # tempo
-BARS   = 160            # nº de compases
-SPB    = 16             # steps por compás (rejilla de semicorcheas: 16 = 4/4)
-STEP_S = (60.0 / BPM) / 4.0   # duración de un step en segundos (1 semicorchea)
+# --- Tempo y rejilla ---------------------------------------------------------
+SR     = 44100
+BPM    = 142.0
+BARS   = 160
+SPB    = 16             # steps por compás (semicorcheas, 4/4)
+STEP_S = (60.0 / BPM) / 4.0
 
 TOTAL_STEPS   = BARS * SPB
 TOTAL_SAMPLES = int(TOTAL_STEPS * STEP_S * SR) + SR  # +1s de cola para reverbs
 
-SWING = 0.525          # >0.5 retrasa los steps impares = swing/groove
+SWING = 0.525          # >0.5 retrasa los steps impares = swing
 
 def spos(step):
-    # step (semicorchea) → índice de sample en el buffer. Sin swing.
     return int(step * STEP_S * SR)
 
 def spos_sw(step):
-    # Igual que spos pero aplica swing: empuja los steps impares un poco tarde.
     base = step * STEP_S * SR
     if step % 2 == 1:
         base += (SWING - 0.5) * 2.0 * STEP_S * SR
     return int(base)
 
 def place(buf, sample, pos, gain=1.0):
-    # Suma un sample mono dentro de un buffer en la posición pos (recortando
-    # si se sale del final). Mezcla aditiva = sumar capas sobre el mismo buffer.
     n = len(sample)
     end = min(pos + n, len(buf))
     if end <= pos:
         return
     buf[pos:end] += sample[:end - pos] * gain
 
-# --- Carga y preparación de samples -----------------------------------------
+# --- Carga de samples --------------------------------------------------------
 SAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'samples')
 
 def load_sample(rel_path, peak=0.9, trim_db=-60.0, fade_out_ms=4.0):
-    # Lee un WAV, lo pasa a mono, lo resamplea a SR, recorta el silencio final
-    # (trim_db), normaliza al pico deseado y aplica un micro fade-out anticlic.
+    # WAV → mono → resample a SR → recorta silencio final → normaliza → fade anticlic.
     data, sr = sf.read(os.path.join(SAMPLES_DIR, rel_path), dtype='float64')
     if data.ndim > 1:
         data = data.mean(axis=1)
@@ -96,8 +82,7 @@ def load_sample(rel_path, peak=0.9, trim_db=-60.0, fade_out_ms=4.0):
     return data
 
 def short_tail(sample, keep_ms, fade_ms=6.0):
-    # Acorta un sample a keep_ms con fade de salida. Para versiones "cerradas"
-    # (p.ej. kick más corto en el upbeat, hats/snare apretados).
+    # Acorta un sample a keep_ms con fade = versión "cerrada".
     n = int(keep_ms * 0.001 * SR)
     if n >= len(sample):
         return sample.copy()
@@ -107,8 +92,7 @@ def short_tail(sample, keep_ms, fade_ms=6.0):
     return out
 
 def load_loop(rel_path, bars=4, peak=0.9):
-    # Carga un loop estéreo y lo estira/comprime por interpolación para que
-    # encaje EXACTO en `bars` compases a nuestro BPM (time-stretch tonto).
+    # Loop estéreo estirado por interpolación para encajar en `bars` a nuestro BPM.
     data, sr = sf.read(os.path.join(SAMPLES_DIR, rel_path), dtype='float64')
     if data.ndim == 1:
         data = np.column_stack([data, data])
@@ -120,29 +104,38 @@ def load_loop(rel_path, bars=4, peak=0.9):
     g  = peak / mx
     return L * g, R * g
 
+def _kick_layers(sample):
+    # Sample + sub-thump afinado (punch/peso) + click transitorio (ataque), saturado.
+    n = len(sample)
+    t = np.arange(n) / SR
+    f      = 52.0 + 95.0 * np.exp(-t / 0.018)
+    phase  = 2 * np.pi * np.cumsum(f) / SR
+    thump  = np.sin(phase) * np.exp(-t / 0.085)
+    click  = RND.standard_normal(n) * np.exp(-t / 0.0016)
+    click  = eq_low_cut(click, freq=1500)
+    out    = sample + thump * 0.55 + click * 0.28
+    out    = saturate(out, drive=1.25, character='warm')
+    return out * (0.97 / (np.max(np.abs(out)) + 1e-12))
+
 print("Cargando samples... ", end='', flush=True)
 
-# Kick: versión larga en el downbeat, versión corta en el upbeat = groove.
-KICK_DN = load_sample('kik/dtdk_kick_bong.wav', peak=0.95)
+# Kick: largo en downbeat, corto en upbeat. Hats abierta/cerrada. Snare open/ghost.
+KICK_DN = _kick_layers(load_sample('kik/dtdk_kick_bong.wav', peak=0.95))
 KICK_UP = short_tail(KICK_DN, keep_ms=140)
 
-# Hi-hats: una abierta (O) y una cerrada (C).
 HAT_O = load_sample('hat/dtdk_hat_napoli.wav', peak=0.85)
 HAT_C = short_tail(load_sample('hat/dtdk_hat_press.wav', peak=0.80), keep_ms=55)
 
-# Snare: golpe principal (open) y ghost notes apretadas (closed).
 SNARE_OPEN   = load_sample('snare/dtdk_snare_rope.wav', peak=0.88)
 SNARE_CLOSED = short_tail(load_sample('snare/dtdk_snare_passion.wav', peak=0.88),
                           keep_ms=90)
 
-# Loop de percusión que rueda bajo todo el groove.
 PERC_LOOP_L, PERC_LOOP_R = load_loop('percus/143bpm.wav', bars=4, peak=0.90)
 
 BAR_S = SPB * STEP_S   # duración de un compás en segundos
 
 def _make_pad_stereo(bars=4):
-    # Pad sintético: triadas (110/164/220 Hz) con varias voces ligeramente
-    # desafinadas (detune) y repartidas L/R para dar anchura y movimiento.
+    # Pad: triadas (110/164/220 Hz) con voces detune repartidas L/R = anchura.
     dur = bars * BAR_S
     n = int(dur * SR)
     t = np.arange(n) / SR
@@ -165,13 +158,15 @@ PAD_LOOP_L, PAD_LOOP_R = _make_pad_stereo(4)
 print("OK")
 print("Sintetizando atmósfera y FX... ", end='', flush=True)
 
-# --- Síntesis de sonidos (todo generado por fórmula, no samples) ------------
-SUB_BOOM = sub_boom(freq=41.0, duration=1.8, decay=1.0, drive=1.4)  # golpe grave
-RSWELL_1 = reverse_swell(duration=1 * BAR_S, f_center=4000)         # swell inverso al peak
+# --- Síntesis de sonidos (numpy, sin samples) -------------------------------
+SUB_BOOM = sub_boom(freq=41.0, duration=1.8, decay=1.0, drive=1.4)
+RSWELL_1 = reverse_swell(duration=1 * BAR_S, f_center=4000)
+RSWELL_BUILD = reverse_swell(duration=4 * BAR_S, f_center=5200)
+RSWELL_LONG  = reverse_swell(duration=8 * BAR_S, f_center=4600)   # riser de la pausa
+IMPACT_S = impact(duration=2.8, tone_freq=110.0, decay=0.8)
 
 def sub_note(freq=55.0, dur=0.17, decay=0.42, drive=1.35):
-    # Sub-bass rodante: seno con envolvente exponencial corta + saturación
-    # tanh. Es el "roll" largo de graves; el kick aporta el punch corto.
+    # Sub rodante: seno con env corta + saturación tanh.
     n = int(dur * SR); t = np.arange(n) / SR
     env = np.exp(-t / decay)
     a = int(0.004 * SR)
@@ -180,15 +175,14 @@ def sub_note(freq=55.0, dur=0.17, decay=0.42, drive=1.35):
     return np.tanh(sig * drive) / np.tanh(drive)
 SUB = sub_note(freq=55.0)
 
-RUMBLE     = rumble_hit(freq=55.0, duration=1.3, decay=0.95, drive=1.3)  # cola grave bajo el kick
-RIM_S      = rim(freq=300.0)            # rimshot percusivo
-SHAKER_S   = shaker(duration=0.05, tilt=0.2)   # shaker corto (ruido filtrado)
+RUMBLE     = rumble_hit(freq=55.0, duration=1.3, decay=0.95, drive=1.3)
+RIM_S      = rim(freq=300.0)
+SHAKER_S   = shaker(duration=0.05, tilt=0.2)
 DRONE_LOOP = atmos_drone(duration=8 * BAR_S, root=55.0, intervals=(0, 7, 12),
-                         cutoff=600.0, brightness=0.0)  # drone armónico de fondo
+                         cutoff=600.0, brightness=0.0)
 
 def synth_stab(freqs=(220.0, 329.63), dur=0.16):
-    # Stab corto por FM (modulación de frecuencia) sobre 2 notas, env rápida
-    # + saturación. Acento rítmico metálico en main/peak.
+    # Stab corto por FM sobre 2 notas, env rápida + saturación.
     n = int(dur * SR); t = np.arange(n) / SR
     sig = np.zeros(n)
     for f in freqs:
@@ -204,8 +198,7 @@ def synth_stab(freqs=(220.0, 329.63), dur=0.16):
     return sig * (0.9 / (np.max(np.abs(sig)) + 1e-12))
 
 def synth_ride(dur=0.20):
-    # Ride/plato: suma de parciales inarmónicos + ruido, env corta. Brillo en
-    # el agudo que sostiene la energía en el peak.
+    # Ride: parciales inarmónicos + ruido, env corta.
     n = int(dur * SR); t = np.arange(n) / SR
     partials = [703, 1103, 1557, 2217, 3175]
     sig = sum(np.sin(2 * np.pi * f * t) * (0.45 / (i + 1)) for i, f in enumerate(partials))
@@ -216,23 +209,47 @@ def synth_ride(dur=0.20):
 
 STAB = synth_stab()
 RIDE = synth_ride()
+CRASH_S = crash(duration=2.2, bright=1.0)
+TOM_S   = tom(freq=150.0)
+
+def synth_clap(dur=0.20):
+    # Clap: ráfagas de ruido (4 rebotes) con cuerpo en 1.5k = densidad en el backbeat.
+    n = int(dur * SR); t = np.arange(n) / SR
+    noise = RND.standard_normal(n)
+    noise = eq_mid_boost(noise, freq=1500, gain_db=+4.0, q=1.0)
+    env = np.zeros(n)
+    for b in (0.0, 0.009, 0.018, 0.028):
+        i = int(b * SR)
+        if i < n: env[i:] += np.exp(-np.arange(n - i) / (0.011 * SR))
+    env /= (np.max(env) + 1e-12)
+    sig = noise * (env * 0.8 + np.exp(-t / 0.13) * 0.2)
+    sig = eq_low_cut(sig, freq=400)
+    return sig * (0.85 / (np.max(np.abs(sig)) + 1e-12))
+CLAP = synth_clap()
+
+# HOOK: stabs afinados (Am) = topline recurrente, motivo de 4 notas por compás.
+HOOK_FREQS = {'A3': 220.0, 'C4': 261.63, 'E4': 329.63, 'G3': 196.0}
+HOOK_NOTE = {nm: synth_stab(freqs=(hz, hz * 1.5), dur=0.24)
+             for nm, hz in HOOK_FREQS.items()}
+HOOK_MOTIF = [(0, 'A3'), (6, 'C4'), (10, 'E4'), (13, 'G3')]
 
 def synth_acid_note(freq, accent=False):
-    # Voz ACID estilo 303 = ÚNICO elemento melódico del tema.
-    # saw+tri+sub → filtro pasa-bajos resonante (SVF) con envolvente de cutoff
-    # (el "wow" característico) → VCA. `accent` abre más el filtro y pega más
-    # fuerte. El barrido de cutoff por nota es lo que da el carácter acid.
+    # Voz ACID 303 (único elemento melódico): saw+tri+sub → SVF resonante con
+    # envolvente de cutoff (el "wow") → VCA. `accent` abre más el filtro y pega más.
     dur = 0.26
     n = int(dur * SR); t = np.arange(n) / SR
-    saw = 2.0 * (t * freq % 1.0) - 1.0                       # diente de sierra
-    tri = 2.0 * np.abs(2.0 * (t * freq % 1.0) - 1.0) - 1.0   # triangular
-    sub = np.sin(2.0 * np.pi * freq * t)                     # seno (sub)
-    src = saw * 0.28 + tri * 0.34 + sub * 0.46               # oscilador mezclado
+    saw = 2.0 * (t * freq % 1.0) - 1.0
+    tri = 2.0 * np.abs(2.0 * (t * freq % 1.0) - 1.0) - 1.0
+    sub = np.sin(2.0 * np.pi * freq * t)
+    det = 0.006
+    saw_u1 = 2.0 * ((t * freq * (1 + det)) % 1.0) - 1.0
+    saw_u2 = 2.0 * ((t * freq * (1 - det)) % 1.0) - 1.0
+    src = (saw * 0.20 + saw_u1 * 0.13 + saw_u2 * 0.13 +
+           tri * 0.30 + sub * 0.42)
     cutoff_peak = 1100.0 if accent else 720.0
     f_decay     = 0.13   if accent else 0.09
-    cutoff_env  = 150.0 + (cutoff_peak - 150.0) * np.exp(-t / f_decay)  # filtro abre y cae
-    resonance   = 1.15
-    # Filtro de variable de estado (SVF) muestra a muestra con cutoff variable.
+    cutoff_env  = 150.0 + (cutoff_peak - 150.0) * np.exp(-t / f_decay)
+    resonance   = 1.9 if accent else 1.5
     out = np.zeros(n)
     low = band = 0.0
     for i in range(n):
@@ -240,26 +257,24 @@ def synth_acid_note(freq, accent=False):
         low += F * band
         high = src[i] - low - band / resonance
         band += F * high
-        out[i] = low   # salida = paso-bajo
+        out[i] = low
     vca_decay = 0.16 if accent else 0.11
-    vca = np.exp(-t / vca_decay) * (1.25 if accent else 1.0)  # envolvente de amplitud
+    vca = np.exp(-t / vca_decay) * (1.25 if accent else 1.0)
     a = int(0.005 * SR)
-    if a < n: vca[:a] *= np.linspace(0, 1, a)                 # micro-ataque anticlic
+    if a < n: vca[:a] *= np.linspace(0, 1, a)
     out *= vca
-    out = np.tanh(out * 1.4) / np.tanh(1.4)                   # saturación suave
-    return out * (0.9 / (np.max(np.abs(out)) + 1e-12))        # normaliza
+    drive = 2.6 if accent else 1.9
+    out = np.tanh(out * drive) / np.tanh(drive)
+    return out * (0.9 / (np.max(np.abs(out)) + 1e-12))
 
-# Notas usadas (Hz) y caché: pre-renderiza cada nota × (normal, acento) una
-# sola vez para no re-sintetizar en el bucle de secuenciación.
+# Caché de notas acid × (normal, acento) = no re-sintetizar en el bucle.
 ACID_FREQS = {'A2': 110.00, 'C3': 130.81, 'D3': 146.83,
               'E3': 164.81, 'G3': 196.00,  'Bb2': 116.54}
 print("\nPrecocinando acid notes... ", end='', flush=True)
 ACID_NOTE = {(nm, ac): synth_acid_note(hz, accent=ac)
              for nm, hz in ACID_FREQS.items() for ac in (False, True)}
 print("OK")
-# Patrón principal (1 compás, 16 steps): (step, nota, acento). Es el ÚNICO
-# patrón de toda la pista — la evolución viene del filtro, no de las notas
-# (hipnosis = repetición). ACID_SPARSE es la versión rala de intro/break.
+# Único patrón de la pista (la evolución viene del filtro). SPARSE = versión rala.
 ACID_PATTERN = [
     (0,  'A2',  True),  (3,  'E3',  False), (5,  'D3',  False),
     (8,  'A2',  True),  (10, 'C3',  False), (13, 'E3',  False),
@@ -275,8 +290,7 @@ ACID_SPARSE = [
 ]
 
 def synth_vocal_chop(pitch=110.0, dur=1.4):
-    # Vocal chop sintético: serie armónica + ruido, formantes vía eq_mid_boost
-    # (570/840 Hz) para imitar una vocal. Textura atmosférica, no melódica.
+    # Vocal chop: serie armónica + ruido, formantes vía eq. Textura, no melodía.
     n = int(dur * SR); t = np.arange(n) / SR
     source = sum(np.sin(2 * np.pi * pitch * k * t) * (0.72 ** k) for k in range(1, 14))
     source += RND.standard_normal(n) * 0.10
@@ -296,9 +310,7 @@ VOCAL = synth_vocal_chop(pitch=110.0)
 
 print("OK")
 
-# --- Buffers por capa --------------------------------------------------------
-# Una pareja L/R de silencio por instrumento. La secuenciación suma hits aquí;
-# luego cada par se procesa por separado (bus) antes de la mezcla final.
+# --- Buffers por capa (L/R) --------------------------------------------------
 kick_L  = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
 kick_R  = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
 snr_L   = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
@@ -329,9 +341,13 @@ shaker_L = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
 shaker_R = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
 drone_L = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
 drone_R = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
+acc_L   = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
+acc_R   = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
+hook_L  = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
+hook_R  = np.zeros(TOTAL_SAMPLES, dtype=np.float64)
 
 def tile_loop(bufL, bufR, loopL, loopR, start_bar, end_bar, gain=1.0):
-    # Repite (tile) un loop estéreo desde start_bar hasta end_bar.
+    # Repite un loop estéreo desde start_bar hasta end_bar.
     s = spos(start_bar * SPB)
     e = min(spos(end_bar * SPB), TOTAL_SAMPLES)
     nl = len(loopL)
@@ -342,13 +358,13 @@ def tile_loop(bufL, bufR, loopL, loopR, start_bar, end_bar, gain=1.0):
         bufR[pos:pos + n] += loopR[:n] * gain
         pos += n
 
-# Capas continuas (no por step): percusión, pad y drone se extienden por tramos.
-tile_loop(perc_L, perc_R, PERC_LOOP_L, PERC_LOOP_R, 16, 152, gain=1.0)
+# Capas continuas: percusión, pad y drone se extienden por tramos.
+tile_loop(perc_L, perc_R, PERC_LOOP_L, PERC_LOOP_R, 8, 152, gain=1.0)
 tile_loop(pad_L,  pad_R,  PAD_LOOP_L,  PAD_LOOP_R,  48, 144, gain=1.0)
-tile_loop(drone_L, drone_R, DRONE_LOOP, DRONE_LOOP, 48, 144, gain=1.0)
+tile_loop(drone_L, drone_R, DRONE_LOOP, DRONE_LOOP, 0, 144, gain=1.0)
 
 def place_stereo(bufL, bufR, mono, pos, gain=1.0, pan=0.0):
-    # Coloca un sample mono en L/R con paneo (pan -1..+1) por atenuación de canal.
+    # Coloca un sample mono en L/R con paneo (pan -1..+1).
     n = len(mono)
     e = min(pos + n, TOTAL_SAMPLES)
     if e <= pos:
@@ -359,12 +375,10 @@ def place_stereo(bufL, bufR, mono, pos, gain=1.0, pan=0.0):
     bufR[pos:e] += mono[:e - pos] * gr
 
 def place_at_bar(bufL, bufR, mono, bar, gain=1.0, pan=0.0):
-    # Coloca un sample al inicio del compás `bar`.
     place_stereo(bufL, bufR, mono, spos(bar * SPB), gain, pan)
 
 def place_end_at_bar(bufL, bufR, mono, end_bar, gain=1.0):
-    # Coloca un sample de modo que TERMINE justo al inicio de end_bar (para
-    # swells/risers que desembocan en un drop).
+    # Coloca un sample que TERMINA al inicio de end_bar (swells/risers a un drop).
     e = spos(end_bar * SPB)
     n = len(mono)
     s = max(0, e - n)
@@ -372,40 +386,68 @@ def place_end_at_bar(bufL, bufR, mono, end_bar, gain=1.0):
     bufL[s:e] += seg * gain
     bufR[s:e] += seg * gain * 0.97
 
-# Único gesto de transición que queda (resto de FX EDM eliminados): lift sutil
-# al entrar el peak en el compás 112.
+# --- FX de transición (impacto, swells, crashes, riser de la pausa) ---------
+place_at_bar(fx_L, fx_R, IMPACT_S, 0, 0.30)
+# Intro: wash con los hats (4) y transiciones del respiro sin bombo (16/24) y groove-in (32).
+place_end_at_bar(fx_L, fx_R, RSWELL_1, 4,  0.10)
+place_end_at_bar(fx_L, fx_R, RSWELL_1, 16, 0.11)
+place_end_at_bar(fx_L, fx_R, RSWELL_1, 24, 0.12)
+place_end_at_bar(fx_L, fx_R, RSWELL_1, 32, 0.13)
+place_at_bar(fx_L, fx_R, SUB_BOOM, 32, 0.14)
 place_at_bar(fx_L, fx_R, SUB_BOOM, 112, 0.22)
 place_end_at_bar(fx_L, fx_R, RSWELL_1, 112, 0.15)
 
+# Pausa (80-95): swell al vacío (80) y al drop (96) + boom cuando vuelve el suelo.
+place_end_at_bar(fx_L, fx_R, RSWELL_1, 80,  0.16)
+place_end_at_bar(fx_L, fx_R, RSWELL_1, 96,  0.20)
+place_at_bar(fx_L, fx_R, SUB_BOOM, 96, 0.18)
+
+# Crashes en aperturas de sección + tom-fill anunciando el peak (111).
+for _cbar, _cg in ((8, 0.30), (24, 0.44), (48, 0.50), (80, 0.42), (96, 0.45),
+                   (112, 0.60), (144, 0.40)):
+    place_at_bar(acc_L, acc_R, CRASH_S, _cbar, _cg)
+place_at_bar(fx_L, fx_R, SUB_BOOM, 24, 0.16)
+for _i, _st in enumerate((8, 10, 12, 14)):
+    _p = spos(111 * SPB + _st)
+    place_stereo(acc_L, acc_R, TOM_S, _p, gain=0.40 + 0.06 * _i,
+                 pan=(0.5 if _i % 2 == 0 else -0.5))
+
+# Breakdown atmosférico hacia el drop (96): riser de reverb inversa largo (88→96),
+# sin redoble de snare. La tensión la construyen filtro del acid + pad/drone.
+place_end_at_bar(fx_L, fx_R, RSWELL_LONG,  96, 0.26)
+place_end_at_bar(fx_L, fx_R, RSWELL_BUILD, 96, 0.14)
+
 print(f"Secuenciando {BARS} barras... ", end='', flush=True)
 
-# --- Mapa de secciones (qué compases son qué) -------------------------------
+# --- Mapa de secciones -------------------------------------------------------
 def in_intro(bar):    return bar < 32
 def in_groovein(bar): return 32 <= bar < 48
-def in_main(bar):     return 48 <= bar < 96
-def in_break(bar):    return 96 <= bar < 104
-def in_rebuild(bar):  return 104 <= bar < 112
+def in_main(bar):     return 48 <= bar < 80
+def in_break(bar):    return 80 <= bar < 96
+def in_rebuild(bar):  return 96 <= bar < 112
 def in_peak(bar):     return 112 <= bar < 144
 def in_outro(bar):    return bar >= 144
 
 def in_groove(bar):
-    # Tramo con backbeat/percusión "completa".
     return (in_groovein(bar) or in_main(bar) or in_rebuild(bar) or in_peak(bar))
 
-STOP_KICK_BARS = (95,)   # único silencio de kick (tensión antes del break)
-# Barras pares donde el acid calla 1 compás justo antes de cambiar de sección
-# (antes de main 48, break 96 y peak 112) = respiro que rompe la monotonía.
-ACID_SKIP_BARS = (46, 94, 110)
+STOP_KICK_BARS = tuple(range(79, 96))        # kick fuera toda la pausa
+KICK_DROP_BARS = (55, 111, 135, 143)         # succión 1 compás en fin de frase
+ACID_SKIP_BARS = (46, 78, 110)               # acid calla antes de cambio de sección
+NO_KICK_BARS = frozenset(range(16, 24))      # respiro: bombo/snare/stab/ride/hook fuera
 
-# --- Bucle de secuenciación: escribe cada compás en los buffers -------------
+# --- Secuenciación: escribe cada compás en los buffers ----------------------
 for bar in range(BARS):
-    gs      = bar * SPB          # step global donde empieza este compás
-    IS_FILL = (bar % 8 == 7)     # cada 8 compases, último = fill
+    gs      = bar * SPB
+    IS_FILL = (bar % 8 == 7)
+    PHRASE     = bar // 8
+    PHRASE_ALT = (PHRASE % 2 == 1)       # alterna sonidos cada 8 compases
+    BREATHER   = bar in NO_KICK_BARS
 
-    # KICK 4x4 + RUMBLE: el kick rueda casi toda la pista (downbeat largo,
-    # upbeat corto). Los 2 primeros compases hacen fade-in de ganancia.
+    # KICK 4x4 + RUMBLE (fade-in los 2 primeros compases).
     kgain = min(1.0, 0.80 + 0.10 * bar) if bar < 2 else 1.0
-    if bar not in STOP_KICK_BARS:
+    if (bar not in STOP_KICK_BARS and bar not in KICK_DROP_BARS
+            and bar not in NO_KICK_BARS):
         for s in (0, 4, 8, 12):
             smp = KICK_DN if s in (0, 8) else KICK_UP
             place(kick_L, smp, spos(gs + s), kgain)
@@ -414,17 +456,16 @@ for bar in range(BARS):
             place(rumble_L, RUMBLE, spos(gs + s), 0.85)
             place(rumble_R, RUMBLE, spos(gs + s), 0.85)
 
-    # SUB rodante en los off-beats. Su ganancia depende de la sección
-    # (crece en rebuild, máximo en peak, decae en outro).
+    # SUB rodante en los off-beats; la ganancia depende de la sección.
     sub_gain = 0.0
-    if in_intro(bar) and bar >= 16:
-        sub_gain = min(0.85, 0.40 + 0.06 * (bar - 16))
+    if in_intro(bar) and bar >= 8:
+        sub_gain = min(0.85, 0.35 + 0.05 * (bar - 8))
     elif in_groovein(bar) or in_main(bar):
         sub_gain = 0.92
     elif in_break(bar):
-        sub_gain = 0.85
+        sub_gain = min(0.58, 0.45 + 0.012 * (bar - 80))   # rueda toda la pausa
     elif in_rebuild(bar):
-        sub_gain = min(0.98, 0.85 + 0.016 * (bar - 104))
+        sub_gain = min(0.98, 0.85 + 0.016 * (bar - 96))
     elif in_peak(bar):
         sub_gain = 1.0
     elif in_outro(bar) and bar < 157:
@@ -436,9 +477,14 @@ for bar in range(BARS):
             p = spos(gs + st)
             place(bass_L, SUB, p, v)
             place(bass_R, SUB, p, v)
+        # Respiro sin bombo: sub también en los downbeats = ancla la pulsación.
+        if BREATHER:
+            for st in (0, 8):
+                p = spos(gs + st)
+                place(bass_L, SUB, p, 0.80 * sub_gain)
+                place(bass_R, SUB, p, 0.80 * sub_gain)
 
-    # HI-HATS: cerradas en las 16 (con drops aleatorios y humanize de
-    # posición/velocidad = sensación humana), abiertas en los off-beats.
+    # HI-HATS: cerradas en las 16 (drops aleatorios + humanize), abiertas en off-beats.
     if bar >= 4:
         for st in range(16):
             if st % 4 != 0 and RND.random() < 0.08:
@@ -454,14 +500,24 @@ for bar in range(BARS):
                 vo = humanize_vel(0.55, 0.08, RND)
                 place(hat_L, HAT_O, po, vo * 0.60)
                 place(hat_R, HAT_O, po, vo * 0.95)
+            if PHRASE_ALT:   # hat abierto extra al final de la frase impar
+                pl = humanize_pos(spos_sw(gs + 15), 2.0, RND)
+                vl = humanize_vel(0.50, 0.06, RND)
+                place(hat_L, HAT_O, pl, vl * 0.60)
+                place(hat_R, HAT_O, pl, vl * 0.95)
 
-    # SNARE: backbeat en steps 4 y 12, ghost notes aleatorias, y fill al final
-    # de cada frase de 8 compases. Fuera del break.
-    if in_groove(bar):
+    # SNARE: backbeat (4,12) + clap, ghost notes y fill de fin de frase.
+    if in_groove(bar) and not BREATHER:
         for st in (4, 12):
             pb = humanize_pos(spos(gs + st), 1.5, RND)
             place(snr_L, SNARE_OPEN, pb, humanize_vel(0.60, 0.06, RND) * 0.97)
             place(snr_R, SNARE_OPEN, pb, humanize_vel(0.60, 0.06, RND))
+            if in_groovein(bar):
+                place(snr_L, CLAP, pb, humanize_vel(0.22, 0.04, RND) * 0.9)
+                place(snr_R, CLAP, pb, humanize_vel(0.22, 0.04, RND))
+            elif in_main(bar) or in_peak(bar):
+                place(snr_L, CLAP, pb, humanize_vel(0.34, 0.05, RND) * 0.9)
+                place(snr_R, CLAP, pb, humanize_vel(0.34, 0.05, RND))
         for st in (6, 10, 14, 15):
             if RND.random() < 0.38:
                 pg = humanize_pos(spos_sw(gs + st), 3.0, RND)
@@ -475,8 +531,7 @@ for bar in range(BARS):
                 place(snr_L, SNARE_CLOSED, pf, vf * 0.95)
                 place(snr_R, SNARE_CLOSED, pf, vf)
 
-    # RIM cada 3 steps (polirritmia que cruza el 4/4) paneado alternando L/R,
-    # + SHAKER en todas las semicorcheas. Dan movimiento estéreo y groove.
+    # RIM cada 3 steps (polirritmia) paneado L/R + SHAKER en las semicorcheas.
     if in_groove(bar):
         for st in range(16):
             if (gs + st) % 3 == 0:
@@ -485,8 +540,6 @@ for bar in range(BARS):
                 place_stereo(rim_L, rim_R, RIM_S, pr,
                              gain=humanize_vel(0.50, 0.06, RND), pan=pan)
         for st in range(16):
-            # Drop ~22% en los off-steps = ralea el shaker, deja respirar el agudo
-            # (antes sonaba en las 16 + ganancia alta = embarrado).
             if st % 2 == 1 and RND.random() < 0.22:
                 continue
             ps  = humanize_pos(spos_sw(gs + st), 2.5, RND)
@@ -494,29 +547,34 @@ for bar in range(BARS):
             pan = 0.4 if st % 2 == 0 else -0.4
             place_stereo(shaker_L, shaker_R, SHAKER_S, ps, gain=vsh, pan=pan)
 
-    # STAB: más denso cuanto más intensa la sección (1 hit en rebuild → 4 en peak).
-    if in_main(bar) or in_rebuild(bar) or in_peak(bar):
+    # STAB: main/rebuild/peak (fuera del groove-in para no apilar con el hook).
+    if (in_main(bar) or in_rebuild(bar) or in_peak(bar)) and not BREATHER:
         if in_peak(bar):
             stab_steps, stab_gain = (2, 6, 10, 14), 0.85
         elif in_rebuild(bar):
             stab_steps, stab_gain = (2,), 0.60
         else:
-            stab_steps, stab_gain = (2, 10), 0.70
+            stab_steps = (6, 14) if PHRASE_ALT else (2, 10)
+            stab_gain = 0.70
         for st in stab_steps:
             place_stereo(stab_L, stab_R, STAB, spos(gs + st), gain=stab_gain)
 
-    # ACID (melodía): mismo patrón siempre; solo cambia la ganancia y si usa el
-    # patrón denso o el ralo. Se coloca en compases pares (cada 2 barras).
-    # Micro-variación para matar la monotonía en 4:30 sin perder la hipnosis:
-    #   - swing: alinea el acid con hats/rim/shaker (todos van con spos_sw).
-    #   - thin: cada 16 barras adelgaza (salta notas no acentuadas).
-    #   - skip: 1 barra de silencio justo antes de cada sección = respiro.
+    # HOOK: motivo cada 4 barras solo en groove-in y peak (en main manda el acid).
+    if (in_groovein(bar) or in_peak(bar)) and bar % 4 == 0 and not BREATHER:
+        hg = 0.85 if in_peak(bar) else 0.50
+        for st, note in HOOK_MOTIF:
+            place_stereo(hook_L, hook_R, HOOK_NOTE[note], spos_sw(gs + st),
+                         gain=hg, pan=(0.25 if st % 4 == 0 else -0.25))
+
+    # ACID (melodía): patrón fijo; varía la ganancia y denso/ralo. Compases pares.
     if bar % 2 == 0 and bar not in ACID_SKIP_BARS:
         ag = pat = None
-        if in_intro(bar) and bar >= 24:
-            ag, pat = 0.45, ACID_SPARSE
+        if in_intro(bar) and bar >= 8:
+            ag = 0.32 if bar < 16 else (0.52 if bar < 24 else 0.58)
+            pat = ACID_SPARSE
         elif in_groovein(bar):
-            ag, pat = 0.62, ACID_PATTERN
+            ag = 0.62
+            pat = ACID_SPARSE if PHRASE_ALT else ACID_PATTERN
         elif in_main(bar):
             ag, pat = 0.82, ACID_PATTERN
         elif in_break(bar):
@@ -526,7 +584,7 @@ for bar in range(BARS):
         elif in_peak(bar):
             ag, pat = 0.94, ACID_PATTERN
         if pat is not None:
-            thin = (bar % 16 == 14)
+            thin = (bar % 16 == 14)   # adelgaza cada 16 barras
             for st, note, acc in pat:
                 if thin and not acc and (st % 3 == 0):
                     continue
@@ -534,21 +592,52 @@ for bar in range(BARS):
                 place(acid_L, ACID_NOTE[(note, acc)], p, ag)
                 place(acid_R, ACID_NOTE[(note, acc)], p, ag)
 
-    # RIDE: en las 16 durante el peak (drive constante), en las negras en el resto.
-    if in_main(bar) or in_rebuild(bar) or in_peak(bar):
+    # ACID THROW: nota acentuada en el step 14 de cada barra-fill (la lanza el delay).
+    if IS_FILL and (in_main(bar) or in_rebuild(bar) or in_peak(bar)):
+        pt = spos_sw(gs + 14)
+        place(acid_L, ACID_NOTE[('A2', True)], pt, 0.95)
+        place(acid_R, ACID_NOTE[('A2', True)], pt, 0.95)
+
+    # RIDE: solo rebuild y peak (descarga los agudos donde ya hay hats/shaker/rim).
+    if (in_rebuild(bar) or in_peak(bar)) and not BREATHER:
         if in_peak(bar):
             for st in range(16):
                 place_stereo(ride_L, ride_R, RIDE, spos(gs + st),
                              gain=0.70 if st % 2 == 0 else 0.45)
         else:
-            rg = 0.60 if in_rebuild(bar) else 0.55
-            for st in (0, 4, 8, 12):
+            rg = 0.60
+            ride_steps = (2, 6, 10, 14) if PHRASE_ALT else (0, 4, 8, 12)
+            for st in ride_steps:
                 place_stereo(ride_L, ride_R, RIDE, spos(gs + st), gain=rg)
 
-# VOCAL chop: hits puntuales al inicio de secciones clave (marcan transiciones).
+    # INTRO: rim + shaker aparecen en 16-31 (la percusión toma el mando sin bombo).
+    if in_intro(bar) and bar >= 16:
+        for st in range(16):
+            if (gs + st) % 3 == 0:
+                pr  = humanize_pos(spos_sw(gs + st), 2.0, RND)
+                pan = 0.5 if ((gs + st) // 3) % 2 == 0 else -0.5
+                place_stereo(rim_L, rim_R, RIM_S, pr,
+                             gain=humanize_vel(0.42, 0.06, RND), pan=pan)
+        for st in range(16):
+            if st % 2 == 1 and RND.random() < 0.25:
+                continue
+            ps  = humanize_pos(spos_sw(gs + st), 2.5, RND)
+            vsh = humanize_vel(0.28 if st % 2 == 0 else 0.18, 0.05, RND)
+            pan = 0.4 if st % 2 == 0 else -0.4
+            place_stereo(shaker_L, shaker_R, SHAKER_S, ps, gain=vsh, pan=pan)
+    # Crescendo de snare en el último compás del intro (31) → empuja al 32.
+    if bar == 31:
+        for _j, st in enumerate((8, 10, 12, 13, 14, 15)):
+            pf = humanize_pos(spos_sw(gs + st), 2.0, RND)
+            vf = humanize_vel(0.18 + 0.06 * _j, 0.04, RND)
+            place(snr_L, SNARE_CLOSED, pf, vf * 0.95)
+            place(snr_R, SNARE_CLOSED, pf, vf)
+
+# VOCAL chop: hits al inicio de secciones clave + entrada de la pausa.
 _VOCAL_HITS = {
-    48: 0.22, 64: 0.20, 80: 0.20,
-    96: 0.30, 112: 0.28, 128: 0.24, 136: 0.20,
+    32: 0.18, 48: 0.22, 64: 0.20,
+    80: 0.30, 82: 0.26, 84: 0.22,
+    96: 0.28, 112: 0.28, 128: 0.24, 136: 0.20,
 }
 for _vbar, _vg in _VOCAL_HITS.items():
     place_stereo(vocal_L, vocal_R, VOCAL, spos(_vbar * SPB), gain=_vg)
@@ -557,81 +646,97 @@ print("OK")
 print("Procesando buses... ", end='', flush=True)
 
 # --- Envolventes de energía por capa ----------------------------------------
-# breakpoint_env construye una curva de ganancia (0..1) a lo largo de todo el
-# tema interpolando puntos (compás, valor). Multiplicar un buffer por su curva
-# = automatizar el fade-in/out de esa capa según la sección. Así se "arregla"
-# la estructura sin tocar la secuenciación: la mezcla respira por secciones.
+# breakpoint_env: curva de ganancia (0..1) por (compás, valor). Multiplica el
+# buffer = automatiza el fade-in/out de la capa según la sección.
 HAT_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
     (0, 0.4), (16, 0.7), (32, 0.9), (48, 1.0),
-    (96, 0.85), (112, 1.0), (144, 0.85),
+    (63, 1.0), (64, 0.0), (71, 0.0), (72, 1.0),       # hats fuera 64-71 (groove desnudo)
+    (79, 1.0), (80, 0.25), (95, 0.40), (96, 1.0),     # pausa: adelgazan, vuelven en el drop
+    (112, 1.0), (144, 0.85), (151, 0.80), (152, 0.0), # outro: fuera en 152
 ], bpm=BPM)
 
 PERC_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (16, 0.60), (48, 0.92), (96, 0.80),
+    (0, 0.0), (8, 0.0), (12, 0.42), (16, 0.65), (48, 0.92),   # entra en 8, manda 16-23
+    (55, 0.92), (56, 0.0), (63, 0.0), (64, 0.92),             # perc fuera 56-63
+    (79, 0.92), (80, 0.25), (88, 0.12), (95, 0.30), (96, 0.95),  # pausa + drop
     (112, 1.0), (144, 0.50), (159, 0.0),
 ], bpm=BPM)
 
 STAB_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (48, 0.80), (96, 0.0), (104, 0.70), (112, 1.0), (144, 0.0),
+    (0, 0.0), (32, 0.55), (48, 0.80),
+    (79, 0.80), (80, 0.0), (96, 0.70), (112, 1.0), (144, 0.0),
 ], bpm=BPM)
 
 RIDE_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (48, 0.75), (96, 0.0), (104, 0.80), (112, 1.0), (144, 0.0),
+    (0, 0.0), (32, 0.45), (48, 0.75),
+    (79, 0.75), (80, 0.0),
+    (96, 0.80), (112, 1.0), (144, 0.0),
+], bpm=BPM)
+
+HOOK_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
+    (0, 0.0), (31, 0.0), (32, 0.55), (48, 0.85),
+    (79, 0.85), (80, 0.0),
+    (111, 0.0), (112, 1.0), (143, 1.0), (144, 0.0),
 ], bpm=BPM)
 
 PAD_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (46, 0.0), (48, 0.60), (96, 0.45), (112, 0.45), (144, 0.0),
+    (0, 0.0), (46, 0.0), (48, 0.60),
+    (79, 0.60), (80, 1.0), (95, 1.0), (96, 0.60),     # pad llena la pausa
+    (112, 0.45), (144, 0.0),
 ], bpm=BPM)
 
 ACID_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (24, 0.35), (32, 0.62), (48, 0.88), (96, 0.60),
-    (104, 0.85), (112, 1.0), (144, 0.45), (159, 0.0),
+    (0, 0.0), (16, 0.30), (24, 0.48), (32, 0.66), (48, 0.88),
+    (80, 0.62), (88, 0.78), (96, 0.88),               # acid crece en la pausa
+    (112, 1.0), (144, 0.45), (151, 0.40), (152, 0.0), # outro: fuera en 152
 ], bpm=BPM)
 
-# Cutoff del filtro del ACID a lo largo del tema = SU forma de evolucionar.
-# Abre lento de intro a peak (más brillo/agresividad) y se cierra en el break.
+# Cutoff del filtro del ACID = su forma de evolucionar (abre intro→peak, cierra en pausa).
 ACID_CUT = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 600), (24, 850), (32, 1100), (48, 1500), (80, 2000),
-    (95, 2100), (96, 950), (104, 1200), (112, 3600), (140, 4200),
-    (144, 1100), (159, 500),
+    (0, 650), (16, 950), (24, 1150), (32, 1350),
+    (48, 1500), (56, 1800), (64, 1350), (72, 1900), (79, 2050),
+    (80, 500), (84, 900), (88, 1500), (92, 2200), (95, 3000), (96, 1000),  # riser en la pausa
+    (104, 1500), (112, 3600), (140, 4400), (144, 1100), (159, 500),
 ], bpm=BPM)
-# LFO triangular (4 compases) que mece el cutoff = wobble vivo, no estático.
-ACID_WOB = lfo(TOTAL_SAMPLES, rate_bars=4.0, depth=320, center=0.0,
-               shape='tri', bpm=BPM)
-ACID_CUTOFF = np.clip(ACID_CUT + ACID_WOB, 360, 5000)  # curva final (acotada)
+ACID_WOB = lfo(TOTAL_SAMPLES, rate_bars=4.0, depth=480, center=0.0,
+               shape='tri', bpm=BPM)   # wobble del cutoff
+ACID_CUTOFF = np.clip(ACID_CUT + ACID_WOB, 360, 5000)
 
 VOCAL_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (48, 0.70), (96, 0.85), (112, 0.88), (144, 0.0),
+    (0, 0.0), (48, 0.70), (80, 0.85), (112, 0.88), (144, 0.0),
 ], bpm=BPM)
 
 RUMBLE_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (20, 0.0), (32, 0.55), (48, 0.85), (96, 0.80),
+    (0, 0.0), (20, 0.0), (32, 0.55), (48, 0.85), (80, 0.80), (96, 0.85),
     (112, 1.0), (144, 0.50), (157, 0.0),
 ], bpm=BPM)
 
 RIM_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (32, 0.60), (48, 0.90), (96, 0.50), (112, 1.0), (144, 0.0),
+    (0, 0.0), (16, 0.50), (32, 0.70), (48, 0.90),
+    (79, 0.90), (80, 0.20), (95, 0.20), (96, 0.90),
+    (112, 1.0), (144, 0.0),
 ], bpm=BPM)
 
 SHAKER_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (32, 0.50), (48, 0.85), (96, 0.70), (112, 1.0), (144, 0.0),
+    (0, 0.0), (16, 0.42), (32, 0.60), (48, 0.85),
+    (79, 0.85), (80, 0.30), (95, 0.25), (96, 0.90),
+    (112, 1.0), (144, 0.0),
 ], bpm=BPM)
 
 DRONE_ENERGY = breakpoint_env(TOTAL_SAMPLES, [
-    (0, 0.0), (46, 0.0), (48, 0.60), (96, 0.55), (112, 0.60), (144, 0.0),
+    (0, 0.30), (4, 0.45), (16, 0.50), (40, 0.50), (46, 0.45), (48, 0.60),
+    (78, 0.60), (80, 0.95), (95, 1.0), (96, 0.60),    # drone llena la pausa
+    (112, 0.60), (144, 0.0),
 ], bpm=BPM)
 
-# Cutoff del shaker mecido por un LFO lento (8 compases) = brillo respirante.
 SHAKER_CUT = np.clip(lfo(TOTAL_SAMPLES, rate_bars=8.0, depth=3000, center=9500,
                          shape='sin', bpm=BPM), 5500, 13000)
 
 # --- Procesado por bus -------------------------------------------------------
-# Cada capa pasa por su cadena: low-cut para limpiar graves, EQ para tallar el
-# timbre, saturación para densidad, comp para pegada y reverb/delay para
-# espacio. El sidechain con kick_trigger hace "respirar" las capas al ritmo
-# del bombo (deja sitio al kick y al sub).
+# Cada capa: low-cut + EQ + saturación + comp + reverb/delay. El sidechain al
+# kick_trigger hace respirar las capas al ritmo del bombo.
 
-# KICK: punch corto. Click 3.4k para que pegue en PA, LP a 5.5k, low-mid limpio.
+# KICK
 for ch in [kick_L, kick_R]:
     ch[:] = eq_low_cut(ch, freq=42)
     ch[:] = eq_low_shelf(ch, freq=55,   gain_db=+1.0)
@@ -644,11 +749,9 @@ for ch in [kick_L, kick_R]:
     ch[:] = saturate(ch, drive=1.3, character='warm')
     ch[:] = compress(ch, threshold=0.38, ratio=3.5, attack_ms=1.5, release_ms=80)
 
-# Señal disparadora del sidechain: mezcla mono del kick ya procesado.
-kick_trigger = (kick_L + kick_R) * 0.5
+kick_trigger = (kick_L + kick_R) * 0.5   # disparador del sidechain
 
-# Eco ping-pong del kick (dotted 1/8) filtrado y duckeado por el propio kick:
-# añade groove sin emborronar los graves.
+# Eco ping-pong del kick (dotted 1/8) filtrado y duckeado por el propio kick.
 KICK_DLY_S = (60.0 / BPM) * 0.75
 def _kick_echo_pp(mono):
     tap = eq_low_cut(mono, freq=170)
@@ -676,17 +779,16 @@ _ke_l, _ke_r = _kick_echo_pp(kick_trigger)
 kick_L[:] = kick_L + _ke_l * KDLY_WET
 kick_R[:] = kick_R + _ke_r * KDLY_WET
 
-# HATS: aire arriba, hueco en 1.2k para que no enmascaren, comp para control.
+# HATS: dueños del brillo (8-10k); hueco en 1.2k y carve en 5k (para snare/perc).
 for ch in [hat_L, hat_R]:
-    ch[:] = eq_high_shelf_biquad(ch, freq=9500, gain_db=+2.5)
+    ch[:] = eq_high_shelf_biquad(ch, freq=9500, gain_db=+2.0)
     ch[:] = eq_mid_boost(ch,      freq=1200, gain_db=-2.5, q=1.2)
-    ch[:] = eq_mid_boost(ch,      freq=5000, gain_db=+1.0, q=2.0)
+    ch[:] = eq_mid_boost(ch,      freq=5000, gain_db=-1.5, q=1.5)
     ch[:] = compress(ch, threshold=0.55, ratio=2.5, attack_ms=2.5, release_ms=55)
 hat_L[:] *= HAT_ENERGY
 hat_R[:] *= HAT_ENERGY
 
-# PERC loop: limpia graves, snap en agudos, satura, comp y sidechain al kick.
-# Luego delay ping-pong + reverb corta para profundidad.
+# PERC loop: EQ + saturación + comp + sidechain, delay ping-pong y reverb corta.
 for ch in [perc_L, perc_R]:
     ch[:] = eq_low_cut(ch, freq=160)
     ch[:] = eq_mid_boost(ch, freq=400,  gain_db=-2.0, q=1.0)
@@ -715,7 +817,7 @@ perc_R[:] = reverb_space(perc_R, predelay_ms=19, decay=0.30, room=0.38,
 perc_L[:] *= PERC_ENERGY
 perc_R[:] *= PERC_ENERGY
 
-# SNARE: cuerpo en 220, crack en 3.2k, aire en 6.5k (rellena la zona 2-5k).
+# SNARE: cuerpo 220, crack 3.2k, aire 6.5k.
 for ch in [snr_L, snr_R]:
     ch[:] = eq_low_cut(ch, freq=180)
     ch[:] = eq_mid_boost(ch, freq=220,  gain_db=+2.0, q=1.2)
@@ -723,8 +825,7 @@ for ch in [snr_L, snr_R]:
     ch[:] = eq_high_shelf_biquad(ch, freq=6500, gain_db=+2.0)
     ch[:] = compress(ch, threshold=0.40, ratio=4.0, attack_ms=1.0, release_ms=50)
 
-# SUB: pasa-bajos a 175 Hz (solo graves) + sidechain DURO al kick (ratio 12)
-# para que kick y sub no se peleen por el rango bajo = graves limpios en club.
+# SUB: LP 175 + sidechain duro al kick = graves limpios.
 for ch in [bass_L, bass_R]:
     ch[:] = eq_low_cut(ch, freq=33)
     ch[:] = eq_low_shelf(ch, freq=60, gain_db=+1.5)
@@ -733,18 +834,18 @@ for ch in [bass_L, bass_R]:
     ch[:] = sidechain_compress(ch, kick_trigger, threshold=0.16, ratio=12.0,
                                 attack_ms=0.5, release_ms=105.0)
 
-# FX (boom/swell del peak): reverb plate generosa para que llene el momento.
+# FX (boom/swell): reverb plate generosa.
 for ch in [fx_L, fx_R]:
     ch[:] = eq_low_shelf(ch, freq=60, gain_db=+1.5)
     ch[:] = compress(ch, threshold=0.55, ratio=2.5, attack_ms=3, release_ms=140)
 fx_L[:] = reverb_plate(fx_L, decay=0.45, room=0.55, wet=0.22)
 fx_R[:] = reverb_plate(fx_R, decay=0.45, room=0.58, wet=0.26)
 
-# STAB: saturado y comprimido, sidechain al kick, reverb corta. Acento seco.
+# STAB: saturado, comp, sidechain, reverb corta.
 for ch in [stab_L, stab_R]:
     ch[:] = eq_low_cut(ch, freq=200)
     ch[:] = eq_mid_boost(ch, freq=400,  gain_db=-2.0, q=1.0)
-    ch[:] = saturate(ch, drive=1.8, character='warm')
+    ch[:] = saturate(ch, drive=1.4, character='warm')
     ch[:] = compress(ch, threshold=0.35, ratio=5.0, attack_ms=1.0, release_ms=60)
     ch[:] = sidechain_compress(ch, kick_trigger, threshold=0.25, ratio=5.0,
                                 attack_ms=1.0, release_ms=50.0)
@@ -753,15 +854,15 @@ stab_R[:] = reverb_space(stab_R, predelay_ms=12, decay=0.22, room=0.30, damping=
 stab_L[:] *= STAB_ENERGY
 stab_R[:] *= STAB_ENERGY
 
-# RIDE: solo agudos (low-cut 2k) + brillo. Sostiene la energía arriba.
+# RIDE: agudos (low-cut 2k) + brillo moderado.
 for ch in [ride_L, ride_R]:
     ch[:] = eq_low_cut(ch, freq=2000)
-    ch[:] = eq_high_shelf_biquad(ch, freq=8000, gain_db=+3.0)
+    ch[:] = eq_high_shelf_biquad(ch, freq=8000, gain_db=+1.5)
     ch[:] = compress(ch, threshold=0.50, ratio=2.5, attack_ms=3.0, release_ms=60)
 ride_L[:] *= RIDE_ENERGY
 ride_R[:] *= RIDE_ENERGY
 
-# PAD: filtrado oscuro (LP 1.2k) + reverb larga = colchón armónico al fondo.
+# PAD: oscuro (LP 1.2k) + reverb larga = colchón armónico.
 for ch in [pad_L, pad_R]:
     ch[:] = eq_low_cut(ch, freq=60)
     ch[:] = eq_lp(ch, freq=1200)
@@ -773,9 +874,7 @@ pad_R[:] = reverb_plate(pad_R, decay=0.55, room=0.68, wet=0.44)
 pad_L[:] *= PAD_ENERGY
 pad_R[:] *= PAD_ENERGY
 
-# ACID bus: aquí ocurre la magia hipnótica. moving_lowpass aplica la curva
-# ACID_CUTOFF (env + LFO) a TODA la pista → el patrón fijo "evoluciona" solo
-# por filtro. Más saturación, dub delay sidechained y reverb mínima.
+# ACID: moving_lowpass(ACID_CUTOFF) → el patrón fijo evoluciona por filtro.
 for ch in [acid_L, acid_R]:
     ch[:] = eq_low_cut(ch, freq=50)
     ch[:] = eq_low_shelf(ch, freq=90, gain_db=+2.5)
@@ -783,7 +882,7 @@ for ch in [acid_L, acid_R]:
     ch[:] = compress(ch, threshold=0.32, ratio=6.0, attack_ms=2.0, release_ms=80)
     ch[:] = sidechain_compress(ch, kick_trigger, threshold=0.18, ratio=8.0,
                                 attack_ms=0.5, release_ms=90.0)
-acid_L[:] = moving_lowpass(acid_L, ACID_CUTOFF, q=0.75)   # filtro vivo automatizado
+acid_L[:] = moving_lowpass(acid_L, ACID_CUTOFF, q=0.75)
 acid_R[:] = moving_lowpass(acid_R, ACID_CUTOFF, q=0.75)
 acid_L[:] = saturate(acid_L, drive=1.15, character='warm')
 acid_R[:] = saturate(acid_R, drive=1.15, character='warm')
@@ -800,7 +899,7 @@ acid_R[:] = reverb_space(acid_R, predelay_ms=8, decay=0.16, room=0.22, damping=0
 acid_L[:] *= ACID_ENERGY
 acid_R[:] *= ACID_ENERGY
 
-# VOCAL: reverb plate muy húmeda = lejano, fantasmal, no protagonista.
+# VOCAL: reverb muy húmeda = lejano, fantasmal.
 for ch in [vocal_L, vocal_R]:
     ch[:] = eq_low_cut(ch, freq=80)
     ch[:] = eq_mid_boost(ch, freq=250, gain_db=-3.0, q=1.2)
@@ -826,10 +925,11 @@ rumble_R[:] = sidechain_compress(rumble_R, kick_trigger, threshold=0.15, ratio=1
 rumble_L[:] *= RUMBLE_ENERGY
 rumble_R[:] *= RUMBLE_ENERGY
 
-# RIM: delay ping-pong (1/8) duckeado = rebotes estéreo rítmicos.
+# RIM: cuerpo (1-3k), agudo recortado (fuera de los hats), delay ping-pong duckeado.
 for ch in [rim_L, rim_R]:
     ch[:] = eq_low_cut(ch, freq=250)
     ch[:] = eq_mid_boost(ch, freq=1800, gain_db=+2.0, q=1.0)
+    ch[:] = eq_high_shelf_biquad(ch, freq=8500, gain_db=-2.5)
     ch[:] = compress(ch, threshold=0.45, ratio=3.0, attack_ms=1.0, release_ms=50)
 RIM_DELAY_S = (60.0 / BPM) * 0.5
 rml, rmr = delay_pingpong(rim_L, rim_R, RIM_DELAY_S, feedback=0.34, n_echoes=5, wet=1.0)
@@ -844,9 +944,9 @@ rim_R[:] = reverb_space(rim_R, predelay_ms=13, decay=0.20, room=0.27, damping=0.
 rim_L[:] *= RIM_ENERGY
 rim_R[:] *= RIM_ENERGY
 
-# SHAKER: filtro móvil (SHAKER_CUT) que respira lento = textura viva en agudos.
+# SHAKER: aire (>10k), filtro móvil que respira, sidechain.
 for ch in [shaker_L, shaker_R]:
-    ch[:] = eq_low_cut(ch, freq=2000)
+    ch[:] = eq_low_cut(ch, freq=3500)
     ch[:] = compress(ch, threshold=0.50, ratio=2.5, attack_ms=1.0, release_ms=40)
 shaker_L[:] = moving_lowpass(shaker_L, SHAKER_CUT, q=0.70)
 shaker_R[:] = moving_lowpass(shaker_R, SHAKER_CUT, q=0.70)
@@ -857,7 +957,7 @@ shaker_R[:] = sidechain_compress(shaker_R, kick_trigger, threshold=0.30, ratio=3
 shaker_L[:] *= SHAKER_ENERGY
 shaker_R[:] *= SHAKER_ENERGY
 
-# DRONE: muy oscuro (LP 600) + reverb = zumbido armónico subliminal de fondo.
+# DRONE: muy oscuro (LP 600) + reverb = zumbido de fondo.
 for ch in [drone_L, drone_R]:
     ch[:] = eq_low_cut(ch, freq=70)
     ch[:] = eq_lp(ch, freq=600)
@@ -869,9 +969,50 @@ drone_R[:] = reverb_plate(drone_R, decay=0.60, room=0.63, wet=0.40)
 drone_L[:] *= DRONE_ENERGY
 drone_R[:] *= DRONE_ENERGY
 
+# ACENTOS (crash/tom): low-cut, brillo, reverb media.
+for ch in [acc_L, acc_R]:
+    ch[:] = eq_low_cut(ch, freq=120)
+    ch[:] = eq_high_shelf_biquad(ch, freq=9000, gain_db=+2.0)
+    ch[:] = compress(ch, threshold=0.50, ratio=2.5, attack_ms=3.0, release_ms=120)
+acc_L[:] = reverb_plate(acc_L, decay=0.45, room=0.55, wet=0.22)
+acc_R[:] = reverb_plate(acc_R, decay=0.45, room=0.58, wet=0.26)
+
+# HOOK: presencia media, saturado, sidechain + delay/reverb.
+for ch in [hook_L, hook_R]:
+    ch[:] = eq_low_cut(ch, freq=180)
+    ch[:] = eq_mid_boost(ch, freq=1200, gain_db=+2.0, q=1.0)
+    ch[:] = saturate(ch, drive=1.5, character='warm')
+    ch[:] = compress(ch, threshold=0.38, ratio=4.0, attack_ms=2.0, release_ms=70)
+    ch[:] = sidechain_compress(ch, kick_trigger, threshold=0.22, ratio=5.0,
+                                attack_ms=1.0, release_ms=70.0)
+hd_l, hd_r = delay_pingpong(hook_L, hook_R, (60.0 / BPM) * 0.75,
+                            feedback=0.28, n_echoes=4, wet=1.0)
+hook_L[:] = hook_L + eq_lp(hd_l - hook_L, freq=4500) * 0.12
+hook_R[:] = hook_R + eq_lp(hd_r - hook_R, freq=4500) * 0.12
+hook_L[:] = reverb_space(hook_L, predelay_ms=10, decay=0.28, room=0.34, damping=0.70, wet=0.14)
+hook_R[:] = reverb_space(hook_R, predelay_ms=13, decay=0.28, room=0.36, damping=0.70, wet=0.15)
+hook_L[:] *= HOOK_ENERGY
+hook_R[:] *= HOOK_ENERGY
+
+# --- Reverb SEND compartida (sala común para cohesión) ----------------------
+send_L = (perc_L * 0.45 + stab_L * 0.65 + rim_L * 0.40 + snr_L * 0.45 +
+          acid_L * 0.30 + ride_L * 0.35 + shaker_L * 0.20)
+send_R = (perc_R * 0.45 + stab_R * 0.65 + rim_R * 0.40 + snr_R * 0.45 +
+          acid_R * 0.30 + ride_R * 0.35 + shaker_R * 0.20)
+send_L = eq_low_cut(send_L, freq=300)
+send_R = eq_low_cut(send_R, freq=300)
+rev_L = reverb_plate(send_L, decay=0.52, room=0.62, wet=1.0)
+rev_R = reverb_plate(send_R, decay=0.52, room=0.66, wet=1.0)
+rev_L = eq_high_shelf_biquad(rev_L, freq=9000, gain_db=-2.0)
+rev_R = eq_high_shelf_biquad(rev_R, freq=9000, gain_db=-2.0)
+rev_L = sidechain_compress(rev_L, kick_trigger, threshold=0.20, ratio=4.0,
+                           attack_ms=2.0, release_ms=120.0)
+rev_R = sidechain_compress(rev_R, kick_trigger, threshold=0.20, ratio=4.0,
+                           attack_ms=2.0, release_ms=120.0)
+
 print("OK")
 
-# --- Niveles de mezcla (balance relativo de cada capa) ----------------------
+# --- Niveles de mezcla -------------------------------------------------------
 GAIN_KICK  = 0.94
 GAIN_SNARE = 0.54
 GAIN_HAT   = 0.40
@@ -883,28 +1024,30 @@ GAIN_RIDE  = 0.30
 GAIN_PAD   = 0.11
 GAIN_ACID  = 0.24
 GAIN_VOCAL = 0.18
-GAIN_RUMBLE = 0.30
+GAIN_RUMBLE = 0.22
 GAIN_RIM    = 0.55
-GAIN_SHAKER = 0.9
+GAIN_SHAKER = 0.62
 GAIN_DRONE  = 0.38
+GAIN_ACC    = 0.42
+GAIN_REV    = 0.24
+GAIN_HOOK   = 0.30
 
-# Suma ponderada de todas las capas = mezcla estéreo final (pre-master).
 mix_L = (kick_L * GAIN_KICK + snr_L * GAIN_SNARE + hat_L * GAIN_HAT +
          perc_L * GAIN_PERC + bass_L * GAIN_BASS + fx_L * GAIN_FX +
          stab_L * GAIN_STAB + ride_L * GAIN_RIDE + pad_L * GAIN_PAD +
          acid_L * GAIN_ACID + vocal_L * GAIN_VOCAL +
          rumble_L * GAIN_RUMBLE + rim_L * GAIN_RIM +
-         shaker_L * GAIN_SHAKER + drone_L * GAIN_DRONE)
+         shaker_L * GAIN_SHAKER + drone_L * GAIN_DRONE +
+         acc_L * GAIN_ACC + rev_L * GAIN_REV + hook_L * GAIN_HOOK)
 mix_R = (kick_R * GAIN_KICK + snr_R * GAIN_SNARE + hat_R * GAIN_HAT +
          perc_R * GAIN_PERC + bass_R * GAIN_BASS + fx_R * GAIN_FX +
          stab_R * GAIN_STAB + ride_R * GAIN_RIDE + pad_R * GAIN_PAD +
          acid_R * GAIN_ACID + vocal_R * GAIN_VOCAL +
          rumble_R * GAIN_RUMBLE + rim_R * GAIN_RIM +
-         shaker_R * GAIN_SHAKER + drone_R * GAIN_DRONE)
+         shaker_R * GAIN_SHAKER + drone_R * GAIN_DRONE +
+         acc_R * GAIN_ACC + rev_R * GAIN_REV + hook_R * GAIN_HOOK)
 
-# --- Export de stems --------------------------------------------------------
-# Cada capa (ya con su ganancia de mezcla) se guarda suelta en stems/ para
-# poder remezclar/DJ fuera. Son las pistas individuales, sin master.
+# --- Export de stems (pistas sueltas, sin master) ---------------------------
 print("Exportando stems... ", end='', flush=True)
 STEMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stems')
 os.makedirs(STEMS_DIR, exist_ok=True)
@@ -924,71 +1067,74 @@ STEMS = [
     ('rim',   rim_L,   rim_R,   GAIN_RIM),
     ('shaker', shaker_L, shaker_R, GAIN_SHAKER),
     ('drone', drone_L, drone_R, GAIN_DRONE),
+    ('acc',   acc_L,   acc_R,   GAIN_ACC),
+    ('rev',   rev_L,   rev_R,   GAIN_REV),
+    ('hook',  hook_L,  hook_R,  GAIN_HOOK),
 ]
 for name, L, R, g in STEMS:
     stem = np.column_stack([(L * g).astype(np.float32), (R * g).astype(np.float32)])
     sf.write(os.path.join(STEMS_DIR, f'{name}.wav'), stem, SR, subtype='PCM_24')
 print(f"OK ({len(STEMS)} pistas → stems/)")
 
-# --- Master bus -------------------------------------------------------------
-# Cadena de masterización sobre la mezcla completa, en orden:
+# --- Master bus --------------------------------------------------------------
 print("Master bus... ", end='', flush=True)
 
-# 0) DJ FILTER: high-pass automatizado en intro (0-16) y outro (152-159). Con
-#    cutoff alto recorta los graves para mezclar la pista de entrada/salida
-#    sobre otro track (uso real de DJ); en el cuerpo (16-152) el filtro está
-#    abierto a 20 Hz = pasa todo, no toca el sonido.
+# 0) DJ filter: high-pass automatizado en intro (0-16) y outro (152-159).
 DJ_HP_CUT = breakpoint_env(TOTAL_SAMPLES, [
     (0, 520), (8, 200), (16, 20), (152, 20), (156, 220), (159, 520),
 ], bpm=BPM)
 mix_L = moving_highpass(mix_L, DJ_HP_CUT, q=0.7)
 mix_R = moving_highpass(mix_R, DJ_HP_CUT, q=0.7)
 
-# 1) EQ master: domar sub (low-cut 24 + shelf -2), quitar mud (205 Hz),
-#    presencia (2.6k) y aire (11k). Va ANTES del comp.
+# 1) EQ master: domar sub, quitar mud (205), domar dureza (3.3k), aire suave (11k).
 for ch in [mix_L, mix_R]:
     ch[:] = eq_low_cut(ch, freq=24)
     ch[:] = eq_low_shelf(ch, freq=45, gain_db=-2.0)
     ch[:] = eq_mid_boost(ch, freq=205, gain_db=-2.6, q=1.1)
-    ch[:] = eq_mid_boost(ch, freq=2600, gain_db=+1.2, q=0.8)
-    ch[:] = eq_high_shelf_biquad(ch, freq=11000, gain_db=+2.5)
+    ch[:] = eq_mid_boost(ch, freq=2600, gain_db=+0.8, q=0.8)
+    ch[:] = eq_mid_boost(ch, freq=3300, gain_db=-1.8, q=1.0)
+    ch[:] = eq_high_shelf_biquad(ch, freq=11000, gain_db=+1.2)
 
-# 2) Glue compressor suave (ratio 1.4) que pega la mezcla sin aplastar.
+# 2) Glue compressor suave.
 mix_L[:] = compress(mix_L, threshold=0.72, ratio=1.4, attack_ms=20, release_ms=280)
 mix_R[:] = compress(mix_R, threshold=0.72, ratio=1.4, attack_ms=20, release_ms=280)
 
-# 3) Graves a mono (por debajo de 160 Hz) + ensanchar el estéreo de los medios/agudos.
+# 2b) Saturación de master (cinta) sutil.
+mix_L[:] = saturate(mix_L, drive=1.05, character='warm')
+mix_R[:] = saturate(mix_R, drive=1.05, character='warm')
+
+# 3) Graves a mono (<160 Hz) + ensanchar medios/agudos.
 mix_L, mix_R = mono_low_end(mix_L, mix_R, crossover_hz=160)
 mix_L, mix_R = stereo_width(mix_L, mix_R, amount=0.28)
 
-# 4) Empujar el nivel hacia el limiter (+9 dB sobre el pico actual = loudness).
-#    Hard groove de club pide RMS denso (~-8/-9 dBFS); el soft_clip + brickwall
-#    de abajo absorben los picos extra sin reventar.
+# 4) Empuje a +7 dB hacia el limiter (poco clipping = limpio).
 peak_pre = max(np.max(np.abs(mix_L)), np.max(np.abs(mix_R)), 1e-9)
-target   = 10 ** (+9.0 / 20.0) / peak_pre
+target   = 10 ** (+7.0 / 20.0) / peak_pre
 mix_L *= target
 mix_R *= target
 
-# 5) Soft clip: redondea los picos antes del limiter (más fuerte, menos feo).
-mix_L = soft_clip(mix_L, ceiling=0.97, knee=0.86)
-mix_R = soft_clip(mix_R, ceiling=0.97, knee=0.86)
+# 5) Soft clip suave + 5b) limiter brickwall (-0.8 dB) = fuerte pero limpio.
+mix_L = soft_clip(mix_L, ceiling=0.95, knee=0.78)
+mix_R = soft_clip(mix_R, ceiling=0.95, knee=0.78)
+mix_L = limiter_brickwall(mix_L, threshold_db=-0.8, lookahead_ms=3.0, release_ms=120)
+mix_R = limiter_brickwall(mix_R, threshold_db=-0.8, lookahead_ms=3.0, release_ms=120)
 
-# 6) Fades de entrada/salida del tema.
+# 6) Fades de entrada/salida.
 mix_L = fade_in(mix_L,  1.5)
 mix_R = fade_in(mix_R,  1.5)
 mix_L = fade_out(mix_L, 4.0)
 mix_R = fade_out(mix_R, 4.0)
 
-# 7) Brickwall limiter a -0.7 dBFS: techo final, nada pasa de ahí.
+# 7) Brickwall final a -0.7 dBFS.
 mix_L = limiter_brickwall(mix_L, threshold_db=-0.7, lookahead_ms=3.0, release_ms=120)
 mix_R = limiter_brickwall(mix_R, threshold_db=-0.7, lookahead_ms=3.0, release_ms=120)
 
 print("OK")
 
-# --- Export final + métricas ------------------------------------------------
+# --- Export final + métricas -------------------------------------------------
 stereo  = np.column_stack([mix_L.astype(np.float32), mix_R.astype(np.float32)])
-peak_db = 20 * np.log10(np.max(np.abs(stereo)) + 1e-10)            # pico (dBFS)
-rms_db  = 20 * np.log10(np.sqrt(np.mean(stereo**2)) + 1e-10)       # loudness aprox (dBFS)
+peak_db = 20 * np.log10(np.max(np.abs(stereo)) + 1e-10)
+rms_db  = 20 * np.log10(np.sqrt(np.mean(stereo**2)) + 1e-10)
 
 output_file = '418-hypnotic-tea.wav'
 sf.write(output_file, stereo, SR, subtype='PCM_24')
